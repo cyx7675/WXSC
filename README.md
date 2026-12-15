@@ -40,6 +40,38 @@ flowchart LR
 
 两路串口正常工作配置均为 **115200、8N1**。外设回调见 [main.c](Core/Src/main.c)，任务、队列和同步对象见 [freertos.c](Core/Src/freertos.c)，串口初始化见 [usart.c](Core/Src/usart.c)。
 
+## FreeRTOS 任务如何协作
+
+接收中断把数据交给队列，解析任务完成换算后再通知下游。沿着下表可以从外设回调追踪到最终的发送任务。
+
+| 数据来源 | 传递方式 | 消费任务与输出 |
+| --- | --- | --- |
+| CAN1 接收中断 | `q_imu_raw`，16 个 CAN 帧 | `task_imu_rx` 更新 `g_imu_data`，置位 `EVT_IMU_READY` |
+| USART1 接收回调 | `q_gps_raw`，4 个 GPS 数据块指针 | `task_gps_rx` 更新 `g_gps_data`，置位 `EVT_GPS_READY` |
+| IMU 和 GPS 共享数据 | `task_nav` 等待 IMU 事件，再检查 GPS 事件 | 复制数据快照，分组发送到 CAN2 |
+| CAN2 接收中断 | `q_can2_rx`，8 个 CAN 帧 | `task_can2` 组装结果，通过 `q_nav_result` 传递结果指针，队列深度为 4 |
+| ADC 循环 DMA | `task_adc` 读取缓冲区，更新 `g_adc_data` 并置位 `EVT_ADC_READY` | `task_tx_pack` 处理 ADC 事件，再检查 U34 结果队列 |
+
+事件位只表示有数据可读。若生产者在消费者读取前多次置位，消费者可能只看到最新快照。排查漏采时，需要结合发送序号、接收记录和任务计数，不能只看事件次数。
+
+## CAN2 与 U34 的通信约定
+
+每帧使用标准 ID 和 8 字节载荷，多字节字段按小端序排列。下表按载荷中的先后顺序列出字段，字节下标从 0 开始。
+
+| 方向 | CAN ID | 载荷布局 |
+| --- | --- | --- |
+| STM32 → U34 | `0x110`、`0x111`、`0x112` | 每帧两个 float32，依次为 Ax/Ay、Az/Gx、Gy/Gz。加速度单位为 m/s²，角速度为 °/s |
+| STM32 → U34 | `0x113` | IMU tick（uint32）、序号、有效标志、2 字节保留位 |
+| STM32 → U34 | `0x120`、`0x121` | 纬度、经度各占一帧，均为 float64，单位为度 |
+| STM32 → U34 | `0x122`、`0x123` | 前者为速度和航向两个 float32。后者为海拔 float32、定位质量、卫星数、2 字节保留位 |
+| STM32 → U34 | `0x124` | GPS tick（uint32）、序号、定位有效标志、2 字节保留位 |
+| U34 → STM32 | `0x210`、`0x211` | 每帧两个 float32，依次为 roll/pitch、yaw/车速 |
+| U34 → STM32 | `0x212` | 温度、转速（uint16）、扭矩、油门、横向加速度（int16，字节 5–6） |
+| U34 → STM32 | `0x213` | 电压、电流各为 uint16，纵向加速度为 int16（字节 4–5） |
+| U34 → STM32 | `0x214`、`0x215` | 固件从前者读取航向，从后者的字节 0 读取 GPS 有效标志 |
+
+收到 `0x210` 时，接收任务开始新一组并清除旧组位图。六个 ID 收齐后，位图为 `0x3F`。固件用此时 STM32 的 `HAL_GetTick()` 标记结果，同组 MOTOR 和 NAV 包共用该时间戳。上位机可以据此关联姿态和车速，两个包的序号各自递增。
+
 ## 上位机解包
 
 先查找帧头字节 `55 AA`，再按第 3 字节的类型确定整包长度。下表为固件设计发送节奏，实际接收率受输入和无线链路影响。
@@ -58,6 +90,27 @@ flowchart LR
 - CRC-16/MODBUS 从帧头算到载荷末尾，排除 CRC 和帧尾。校验失败时丢弃候选帧并重新搜索帧头。
 - ADC 从偏移 8 开始，每三个字节 `b0 b1 b2` 还原两个相邻通道。第一路为 `(b0 << 4) | (b1 >> 4)`，第二路为 `((b1 & 0x0F) << 8) | b2`。例如 `12 3A BC` 对应 `0x123`、`0xABC`。
 - 姿态角和车速的有符号整数值分别除以 100 得到度和 m/s。电机原始量的定标需与 U34 约定。完整字段顺序见 [app_types.h](MDK-ARM/Inc/app_types.h)。
+
+### 示例：用 Python 还原十路 ADC
+
+下面的函数只处理已经通过长度、帧尾和 CRC 检查的 ADC 包载荷。完整包长 27 字节，传入函数的是 `frame[8:23]`。返回列表按 DMA 通道顺序排列，仍为 0–4095 的计数值。
+
+```python
+def decode_adc(payload: bytes) -> list[int]:
+    if len(payload) != 15:
+        raise ValueError("ADC 载荷必须为 15 字节")
+    values = []
+    for i in range(0, 15, 3):
+        b0, b1, b2 = payload[i:i + 3]
+        values.extend([(b0 << 4) | (b1 >> 4), ((b1 & 0x0F) << 8) | b2])
+    return values
+
+
+sample = bytes.fromhex("12 3A BC 00 0F FF 00 10 02 00 30 04 00 50 06")
+assert decode_adc(sample) == [291, 2748, 0, 4095, 1, 2, 3, 4, 5, 6]
+```
+
+使用 Python 3.9 或更高版本运行。断言通过时没有输出。若相邻两个通道同时异常，优先核对中间字节的高、低四位是否分配正确。
 
 ## 联调建议
 
