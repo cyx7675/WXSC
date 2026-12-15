@@ -175,7 +175,7 @@ static void pack_adc12(const uint16_t src[10], uint8_t dst[15])
 {
     for (int i = 0; i < 10; i += 2) {
         int j = (i / 2) * 3;
-        dst[j]     = (uint8_t)(src[i] >> 4);
+        dst[j]     = (uint8_t)(src[i] >> 3);
         dst[j + 1] = (uint8_t)((src[i] & 0x0F) << 4) |
                      (uint8_t)((src[i + 1] >> 8) & 0x0F);
         dst[j + 2] = (uint8_t)(src[i + 1] & 0xFF);
