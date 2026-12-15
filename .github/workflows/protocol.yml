@@ -1,0 +1,39 @@
+name: CRT-WXSC protocol
+on:
+  pull_request:
+    branches: [CRT-WXSC]
+  push:
+    branches: [CRT-WXSC]
+permissions:
+  contents: read
+jobs:
+  telemetry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run protocol checks
+        id: protocol
+        run: python3 tests/protocol.py
+      - name: Summarize protocol checks
+        if: always()
+        shell: python
+        env:
+          RESULT: ${{ steps.protocol.outcome }}
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          import os
+          env = os.environ
+          status = {
+              "success": "**PASS** 主机协议测试全部通过。",
+              "failure": "**FAIL** 编译或断言失败，详见 Run protocol checks 日志。",
+          }.get(env["RESULT"], "**BLOCKED** 测试没有完整执行，请检查前置步骤。")
+          with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+              print("## CRT-WXSC 遥测协议回归", file=report)
+              print(f"- 来源提交 `{env['REVISION']}`", file=report)
+              print(f"- 测试提交 `{env['GITHUB_SHA']}`", file=report)
+              print("- 检查范围为三类包布局、CRC-16/MODBUS、十路 ADC 打包及边界。", file=report)
+              print("-", status, file=report)
+              print("- 本次检查不覆盖 Keil 构建、板上调度和物理串口。", file=report)
