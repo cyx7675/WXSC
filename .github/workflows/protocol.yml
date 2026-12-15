@@ -1,0 +1,17 @@
+name: CRT-WXSC protocol
+on:
+  pull_request:
+    branches: [CRT-WXSC]
+  push:
+    branches: [CRT-WXSC]
+permissions:
+  contents: read
+jobs:
+  telemetry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/protocol.py
