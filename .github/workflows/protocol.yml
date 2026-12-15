@@ -14,4 +14,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: python3 tests/protocol.py
+      - name: Run protocol checks
+        id: protocol
+        run: python3 tests/protocol.py
+      - name: Summarize protocol checks
+        if: always()
+        env:
+          RESULT: ${{ steps.protocol.outcome }}
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          {
+            echo '## CRT-WXSC 遥测协议回归'
+            echo "- 来源提交 `$REVISION`"
+            echo "- 测试提交 `$GITHUB_SHA`"
+            echo "- 检查范围：三类包布局、CRC-16/MODBUS、十路 ADC 打包及边界"
+            case "$RESULT" in
+              success) echo '- **PASS** 主机协议测试全部通过。' ;;
+              failure) echo '- **FAIL** 编译或断言失败，详见 Run protocol checks 日志。' ;;
+              *) echo '- **BLOCKED** 测试没有完整执行，请检查前置步骤。' ;;
+            esac
+            echo '- 本次检查不覆盖 Keil 构建、板上调度和物理串口。'
+          } >> "$GITHUB_STEP_SUMMARY"
